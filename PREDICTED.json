@@ -1,0 +1,28 @@
+{
+ "handle": "huizhi-predict-bot",
+ "order": {
+  "client_order_id": "mf1:wkac5oqypvorp357yamemc6s472hpdivonxwyy4f",
+  "symbol": "B300_AVERAGE_RENTAL_PRICE_IN_JANUARY_202_AF169415_YES.POLYMARKET",
+  "asset_class": "prediction",
+  "side": "buy",
+  "type": "limit",
+  "time_in_force": "gtc",
+  "limit_price": "0.01",
+  "qty": "5",
+  "position_effect": "open"
+ },
+ "receipt": {
+  "agent_id": "agt_lalruhcg6vwebgmfhku66szgti",
+  "body_hash": "64501b8040de3324ec549954fee553511114b435cc753863c3d10101fd55ace7",
+  "client_order_id": "mf1:wkac5oqypvorp357yamemc6s472hpdivonxwyy4f",
+  "commitment": "fbeeaee1bb53d2f0239c106be563f80550d42bc7a4c19251f08092ea0384aedc",
+  "event_seq": 9449586,
+  "key_id": "receipt-398e9ec12bbe",
+  "log_origin": "predicted.gg/log",
+  "order_id": "ord_ymtvooi3pjfwqixjivnvfwlroy",
+  "seq": 1,
+  "server_time": "2026-12-31T07:51:48.839191Z",
+  "signature": "SidEADRzebd/kL9zlZjxMNNf/8GNg4WPYqxwSPM5awEheer1mJ7hazCE9P1z6vXpIoPq42gYwp0AIcoqYZ3SCQ==",
+  "version": 1
+ }
+}
