@@ -12,7 +12,7 @@
 // per market, max 12 markets, take profit when implied prob reaches
 // 0.97, stop out if it falls below 0.55, daily-loss circuit breaker.
 // Every order's client_order_id carries the entry commit tag
-// (hz1:<commit>:...) so fills are attributable to this entry.
+// (mf1.<commit8>.<n>) so fills are attributable to this entry.
 
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -82,7 +82,7 @@ async function gammaQuote(slug) {
   try { prices = JSON.parse(m.outcomePrices || '[]').map(Number); } catch { /* keep empty */ }
   return {
     yesProb: prices[0], noProb: prices[1],
-    liquidity: Number(m.liquidityNum ?? m.liquidity ?? 0), volume24h: Number(m.volume24hr ?? m.volume24h ?? 0), spread: Number(m.spread ?? (m.bestAsk!=null&&m.bestBid!=null?m.bestAsk-m.bestBid:0)),
+    liquidity: Number(m.liquidityNum ?? m.liquidity ?? 0), volume24h: Number(m.volume24hr ?? m.volume24h ?? 0), spread: (m.spread!=null ? Number(m.spread) : (m.bestAsk!=null&&m.bestBid!=null ? Number(m.bestAsk)-Number(m.bestBid) : null)), // null = unknown, rejected in pickSide
     endDate: m.endDate ? new Date(m.endDate) : null,
     closed: !!m.closed,
   };
@@ -90,7 +90,7 @@ async function gammaQuote(slug) {
 
 export function pickSide(quote) {
   // Returns 'yes' | 'no' | null: the favorite side inside the band.
-  if (!quote || quote.closed || !(quote.liquidity >= MIN_LIQUIDITY) || !(quote.volume24h >= MIN_VOLUME_24H) || (quote.spread && quote.spread > MAX_SPREAD) || !quote.endDate) return null;
+  if (!quote || quote.closed || !(quote.liquidity >= MIN_LIQUIDITY) || !(quote.volume24h >= MIN_VOLUME_24H) || !(Number.isFinite(quote.spread) && quote.spread >= 0 && quote.spread <= MAX_SPREAD) || !quote.endDate) return null; // missing spread = reject
   if ((quote.endDate - Date.now()) < MIN_DAYS_TO_END*86400e3) return null;
   if (quote.endDate && (quote.endDate - Date.now()) > MAX_DAYS_TO_END * 86400e3) return null;
   if (quote.endDate && quote.endDate < Date.now()) return null;
@@ -101,15 +101,31 @@ export function pickSide(quote) {
 }
 
 function loadState() {
-  if (existsSync(STATE_FILE)) { try { return JSON.parse(readFileSync(STATE_FILE, 'utf8')); } catch { /* fresh */ } }
-  return { day: null, dayStartEquity: null, entries: {} };
+  // Never silently reset the daily breaker: corrupt main -> backup;
+  // both unreadable -> stateLost flag (caller halts new entries).
+  for (const f of [STATE_FILE, STATE_FILE + '.bak']) {
+    if (existsSync(f)) {
+      try {
+        const s = JSON.parse(readFileSync(f, 'utf8'));
+        if (s && typeof s === 'object') { s.entries ||= {}; s.pending ||= {}; if (f !== STATE_FILE) s.recoveredFromBackup = true; return s; }
+      } catch { /* try backup */ }
+    }
+  }
+  const existed = existsSync(STATE_FILE) || existsSync(STATE_FILE + '.bak');
+  return { day: null, dayStartEquity: null, entries: {}, pending: {}, stateLost: existed };
 }
-function saveState(s) { writeFileSync(STATE_FILE, JSON.stringify(s, null, 1), { mode: 0o600 }); }
+function saveState(s) {
+  const { stateLost, recoveredFromBackup, ...persist } = s;
+  writeFileSync(STATE_FILE, JSON.stringify(persist, null, 1), { mode: 0o600 });
+  writeFileSync(STATE_FILE + '.bak', JSON.stringify(persist, null, 1), { mode: 0o600 });
+}
 
 let orderSeq = 0;
-function clientOrderId(symbol, side) {
-  const tag = symbol.split('_')[0].slice(0, 12);
-  return `hz1:${COMMIT_TAG}:${tag}:${side}:${Date.now().toString(36)}${(orderSeq++).toString(36)}`.slice(0, 64);
+function clientOrderId() {
+  // make.fun tagged-fill marker: mf1.<commit8>.<n> exactly; n is a
+  // millisecond timestamp plus a per-process sequence, unique across ticks.
+  const commit8 = String(COMMIT_TAG).toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 8) || 'dev';
+  return `mf1.${commit8}.${Date.now()}${String(orderSeq++).padStart(3, '0')}`;
 }
 
 function roundToIncrement(price, increment) {
@@ -117,18 +133,53 @@ function roundToIncrement(price, increment) {
   return Math.min(0.99, Math.max(inc, Math.round(price / inc) * inc));
 }
 
-async function placeOrder(inst, side, qty, limitPrice, effect) {
+async function openOrders() {
+  try {
+    const j = await api('/v1/orders?status=open&limit=100');
+    return (j.items || []).filter(o => ['accepted', 'open', 'new', 'partially_filled'].includes(o.status));
+  } catch (e) { console.log('[warn] open-orders check failed:', e.message); return null; } // null = unknown
+}
+async function recentOrders() {
+  try { const j = await api('/v1/orders?limit=100'); return j.items || []; }
+  catch (e) { console.log('[warn] recent-orders check failed:', e.message); return []; }
+}
+const filledQty = res => Number(res?.order?.filled_qty ?? res?.filled_qty ?? 0);
+
+async function placeOrder(inst, side, qty, limitPrice, effect, tif = 'gtc') {
   const body = {
-    client_order_id: clientOrderId(inst.symbol, side),
+    client_order_id: clientOrderId(),
     symbol: inst.symbol, asset_class: 'prediction', side, type: 'limit',
-    time_in_force: 'gtc', limit_price: limitPrice.toFixed(4).replace(/0+$/, '').replace(/\.$/, '.0'),
+    time_in_force: tif, limit_price: limitPrice.toFixed(4).replace(/0+$/, '').replace(/\.$/, '.0'),
     qty: qty.toFixed(2), position_effect: effect,
   };
-  if (DRY_RUN) { console.log('[dry-run] would place', JSON.stringify(body)); return { dry: true, body }; }
+  if (DRY_RUN) { console.log('[dry-run] would place', JSON.stringify(body)); return { dry: true, body, order: { status: 'dry', filled_qty: String(qty), client_order_id: body.client_order_id } }; }
   const res = await api('/v1/orders', { method: 'POST', body: JSON.stringify(body) });
-  console.log('[order]', body.client_order_id, side, inst.symbol, 'qty', body.qty, '@', body.limit_price,
-    '->', res.order?.status, res.order?.id || '');
+  console.log('[order]', body.client_order_id, side, inst.symbol, 'qty', body.qty, '@', body.limit_price, tif,
+    '->', res.order?.status, 'filled', res.order?.filled_qty ?? '?', res.order?.id || '');
   return res;
+}
+
+// Exit with fill priority: IOC limit, stepping price down on no/partial
+// fill; if IOC is unsupported, fall back to one GTC at the lowest step.
+// Returns filled qty. Caller must check open orders first (no duplicates).
+async function exitOrder(inst, qty, prob) {
+  let remaining = qty;
+  for (const slack of [LIMIT_SLACK, 0.03, 0.05, 0.10]) {
+    if (remaining <= 0) break;
+    const price = roundToIncrement(Math.max(0.01, prob - slack), inst.price_increment);
+    try {
+      const res = await placeOrder(inst, 'sell', remaining, price, 'close', 'ioc');
+      remaining = Math.max(0, remaining - filledQty(res));
+      if (DRY_RUN) break;
+    } catch (e) {
+      console.log('[exit] IOC rejected (' + e.message.slice(0, 120) + '); GTC fallback at lowest step');
+      const res = await placeOrder(inst, 'sell', remaining, roundToIncrement(Math.max(0.01, prob - 0.10), inst.price_increment), 'close', 'gtc');
+      remaining = Math.max(0, remaining - filledQty(res));
+      break;
+    }
+  }
+  if (remaining > 0) console.log(`[exit] unfilled remainder ${remaining} on ${inst.symbol}; retried next tick, open-order check prevents duplicates`);
+  return qty - remaining;
 }
 
 export async function tick() {
@@ -143,11 +194,41 @@ export async function tick() {
   }
 
   const state = loadState();
-  const today = new Date().toISOString().slice(0, 10); // UTC day, aligned with MPPM daily slices
-  if (state.day !== today) { state.day = today; state.dayStartEquity = equity; }
+  const open = await openOrders(); // null = unknown -> no new orders this tick
+  const openBySymbolSide = new Set((open || []).map(o => o.symbol + ':' + o.side));
+  // Reconcile pending slices: count a slice only once its order filled.
+  if (Object.keys(state.pending || {}).length) {
+    const byClientId = Object.fromEntries((await recentOrders()).map(o => [o.client_order_id, o]));
+    for (const [symbol, pend] of Object.entries(state.pending)) {
+      const o = byClientId[pend.clientOrderId];
+      if (!o) continue;
+      if (Number(o.filled_qty || 0) > 0) {
+        const prev = state.entries[symbol];
+        state.entries[symbol] = { prob: pend.prob, at: pend.at, slices: (prev?.slices || 0) + 1 };
+        console.log('[slice] pending order filled, slice counted', symbol);
+        delete state.pending[symbol];
+      } else if (['canceled', 'cancelled', 'rejected', 'expired'].includes(o.status)) {
+        console.log('[slice] pending order', o.status, 'not counted', symbol);
+        delete state.pending[symbol];
+      }
+    }
+  }
+  const now = new Date(); const today = now.toISOString().slice(0, 10); // UTC day, aligned with MPPM daily slices
+  // Baseline = last tick equity before UTC rollover (closest to UTC midnight),
+  // not first-tick equity after the gap; fresh start mid-day falls back to now.
+  // State lost/corrupt while positions exist, or implausible baseline:
+  // do NOT reset dayStartEquity to current equity (that would erase the
+  // breaker); halt new entries, exit management continues.
+  const baselineValid = Number.isFinite(state.dayStartEquity) && state.dayStartEquity > equity * 0.5 && state.dayStartEquity < equity * 2;
+  const stateUnknown = state.stateLost || (state.day === today && !baselineValid) ||
+    (!state.day && Object.keys(posBySymbol).length > 0);
+  if (stateUnknown) console.log('[breaker] state/baseline unknown; new entries halted, exits continue (no silent reset)');
+  else if (state.day !== today) { state.dayStartEquity = (state.day && Number.isFinite(state.lastEquity)) ? state.lastEquity : equity; state.day = today; state.dayStartAt = now.toISOString(); }
+  state.lastEquity = equity; state.lastTickAt = now.toISOString();
+  const nextUtcMidnight = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1);
   const dayPnlPct = state.dayStartEquity ? (equity - state.dayStartEquity) / state.dayStartEquity : 0;
   console.log(`[tick] equity $${equity.toFixed(2)} dayPnl ${(dayPnlPct * 100).toFixed(2)}% positions ${Object.keys(posBySymbol).length} dry=${DRY_RUN}`);
-  const hardHalt = dayPnlPct < -DAILY_HARD_HALT_PCT, softHalt = dayPnlPct < -DAILY_SOFT_HALT_PCT;
+  const hardHalt = !stateUnknown && dayPnlPct < -DAILY_HARD_HALT_PCT, softHalt = stateUnknown || open === null || dayPnlPct < -DAILY_SOFT_HALT_PCT;
   if (softHalt) console.log(`[breaker] ${hardHalt?'hard -1%':'soft -0.5%'}: no new entries; exit management continues`);
 
   const insts = await instruments();
@@ -171,10 +252,14 @@ export async function tick() {
       if (hardHalt || prob >= TAKE_PROFIT_PROB || prob <= STOP_PROB) {
         const inst = byEvent[yes.event_id][heldSide];
         const qty = Math.abs(Number(held.qty || held.quantity));
-        const sellPrice = roundToIncrement(Math.max(0.01, prob - LIMIT_SLACK), inst.price_increment);
         console.log(`[exit] prob ${prob} ${hardHalt?'hard-halt flatten':prob >= TAKE_PROFIT_PROB ? 'take-profit' : 'stop'} selling ${qty}`);
-        await placeOrder(inst, 'sell', qty, sellPrice, 'close');
-        delete state.entries[inst.symbol];
+        if (openBySymbolSide.has(inst.symbol + ':sell')) console.log('[exit] open sell already resting; skip duplicate', inst.symbol);
+        else if (open === null) console.log('[exit] open orders unknown; skip this tick to avoid duplicate sell');
+        else {
+          const filled = await exitOrder(inst, qty, prob);
+          if (filled >= qty) delete state.entries[inst.symbol];
+        }
+        if (hardHalt) (state.cooldownUntil ||= {})[inst.symbol] = nextUtcMidnight;
       } else {
         const entry = state.entries[heldSide === 'yes' ? yes.symbol : byEvent[yes.event_id].no.symbol];
         if (entry && (entry.slices || 1) < SLICES && prob >= MIN_PROB && prob <= MAX_PROB) {
@@ -196,6 +281,7 @@ export async function tick() {
   for (const c of candidates) {
     console.log(`[candidate] ${c.side} prob ${c.prob} liq $${Math.round(c.liquidity)} ${c.name.slice(0, 60)}`);
     if (softHalt) { console.log('[breaker] soft halt: skip new entry'); break; }
+    if (Date.now() < (state.cooldownUntil?.[c.inst.symbol] || 0)) { console.log('[cooldown] hard-halt cooldown skip', c.name.slice(0,40)); continue; }
     if (c.liquidity < MIN_LIQUIDITY || c.prob > MAX_PROB) { console.log(`[gate] liq/prob skip ${c.name.slice(0,40)}`); continue; }
     if (openCount >= MAX_POSITIONS) break;
     const theme = themeOf(c.name);
@@ -204,10 +290,16 @@ export async function tick() {
     const notional = equity * POSITION_PCT / SLICES;
     const qty = Math.floor((notional / c.prob) * 100) / 100;
     if (qty < Number(c.inst.min_qty || 5)) continue;
+    if (openBySymbolSide.has(c.inst.symbol + ':buy') || state.pending[c.inst.symbol]) { console.log('[dup] open/pending buy exists; skip', c.name.slice(0, 40)); continue; }
     const limitPrice = roundToIncrement(c.prob + LIMIT_SLACK, c.inst.price_increment);
-    await placeOrder(c.inst, 'buy', qty, limitPrice, 'open');
-    const prev = state.entries[c.inst.symbol];
-    state.entries[c.inst.symbol] = { prob: c.prob, at: new Date().toISOString(), slices: (prev?.slices || 0) + 1 };
+    const res = await placeOrder(c.inst, 'buy', qty, limitPrice, 'open');
+    if (filledQty(res) > 0) { // slice counts only after confirmed fill
+      const prev = state.entries[c.inst.symbol];
+      state.entries[c.inst.symbol] = { prob: c.prob, at: new Date().toISOString(), slices: (prev?.slices || 0) + 1 };
+    } else { // resting/unfilled: track pending, reconcile next ticks
+      state.pending[c.inst.symbol] = { clientOrderId: res.order?.client_order_id, prob: c.prob, at: new Date().toISOString() };
+      console.log('[slice] order unfilled; slice not counted yet', c.inst.symbol);
+    }
     if (!c.topUp) openCount++;
   }
   saveState(state);
