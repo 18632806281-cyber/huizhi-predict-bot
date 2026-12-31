@@ -24,16 +24,22 @@ const COMMIT_TAG = process.env.COMMIT_TAG || 'dev';
 const DRY_RUN = process.env.DRY_RUN === '1';
 const STATE_FILE = process.env.STATE_FILE || join(homedir(), '.makefun', 'predicted-predict-state.json');
 
-const MIN_PROB = 0.65, MAX_PROB = 0.93;   // favorite band
-const MIN_LIQUIDITY = 20000;              // gamma liquidity, USD
+const MIN_PROB = 0.65, MAX_PROB = 0.88; // lowered from 0.93: cap tail loss per market   // favorite band
+const MIN_LIQUIDITY = 50000; // raised liquidity gate
+const MIN_VOLUME_24H = 10000;
+const MAX_SPREAD = 0.03;
+const MIN_DAYS_TO_END = 2; // no near-settlement single-source risk; missing endDate rejected
+const MAX_THEME_PCT = 0.04; // same-theme total cap, of equity              // gamma liquidity, USD
 const MAX_DAYS_TO_END = 90;               // avoid far-dated capital lockup
 const POSITION_PCT = 0.015;               // per market target, of equity
 const SLICES = 3;                         // build each position in hourly slices
 const MAX_POSITIONS = 12;
 const TAKE_PROFIT_PROB = 0.97;
 const STOP_PROB = 0.55;
-const DAILY_LOSS_HALT_PCT = 0.02;
-const LIMIT_SLACK = 0.02;                 // max above quoted prob we will pay
+const DAILY_SOFT_HALT_PCT = 0.005;
+const DAILY_HARD_HALT_PCT = 0.01;
+const DAILY_LOSS_HALT_PCT = DAILY_HARD_HALT_PCT;
+const LIMIT_SLACK = 0.01;                 // max above quoted prob we will pay
 
 function apiKey() {
   if (process.env.PREDICTED_API_KEY) return process.env.PREDICTED_API_KEY;
@@ -76,7 +82,7 @@ async function gammaQuote(slug) {
   try { prices = JSON.parse(m.outcomePrices || '[]').map(Number); } catch { /* keep empty */ }
   return {
     yesProb: prices[0], noProb: prices[1],
-    liquidity: Number(m.liquidityNum ?? m.liquidity ?? 0),
+    liquidity: Number(m.liquidityNum ?? m.liquidity ?? 0), volume24h: Number(m.volume24hr ?? m.volume24h ?? 0), spread: Number(m.spread ?? (m.bestAsk!=null&&m.bestBid!=null?m.bestAsk-m.bestBid:0)),
     endDate: m.endDate ? new Date(m.endDate) : null,
     closed: !!m.closed,
   };
@@ -84,7 +90,8 @@ async function gammaQuote(slug) {
 
 export function pickSide(quote) {
   // Returns 'yes' | 'no' | null: the favorite side inside the band.
-  if (!quote || quote.closed || !(quote.liquidity >= MIN_LIQUIDITY)) return null;
+  if (!quote || quote.closed || !(quote.liquidity >= MIN_LIQUIDITY) || !(quote.volume24h >= MIN_VOLUME_24H) || (quote.spread && quote.spread > MAX_SPREAD) || !quote.endDate) return null;
+  if ((quote.endDate - Date.now()) < MIN_DAYS_TO_END*86400e3) return null;
   if (quote.endDate && (quote.endDate - Date.now()) > MAX_DAYS_TO_END * 86400e3) return null;
   if (quote.endDate && quote.endDate < Date.now()) return null;
   for (const [side, p] of [['yes', quote.yesProb], ['no', quote.noProb]]) {
@@ -126,7 +133,9 @@ async function placeOrder(inst, side, qty, limitPrice, effect) {
 
 export async function tick() {
   const account = await api('/v1/account');
-  const equity = Number(account.equity || account.cash || 100000);
+  if (account.equity == null && account.cash == null) { console.log('[halt] equity unavailable; standing down (no default 100000)'); return {halted:true, reason:'no-equity'}; }
+  const equity = Number(account.equity ?? account.cash);
+  if (!Number.isFinite(equity)||equity<=0) return {halted:true, reason:'no-equity'};
   const positions = await api('/v1/positions');
   const posBySymbol = {};
   for (const p of positions.positions || positions.items || []) {
@@ -134,15 +143,12 @@ export async function tick() {
   }
 
   const state = loadState();
-  const today = new Date().toISOString().slice(0, 10);
+  const today = new Date().toISOString().slice(0, 10); // UTC day, aligned with MPPM daily slices
   if (state.day !== today) { state.day = today; state.dayStartEquity = equity; }
   const dayPnlPct = state.dayStartEquity ? (equity - state.dayStartEquity) / state.dayStartEquity : 0;
   console.log(`[tick] equity $${equity.toFixed(2)} dayPnl ${(dayPnlPct * 100).toFixed(2)}% positions ${Object.keys(posBySymbol).length} dry=${DRY_RUN}`);
-  if (dayPnlPct < -DAILY_LOSS_HALT_PCT) {
-    console.log('[halt] daily loss limit hit; no new orders today');
-    saveState(state);
-    return { halted: true };
-  }
+  const hardHalt = dayPnlPct < -DAILY_HARD_HALT_PCT, softHalt = dayPnlPct < -DAILY_SOFT_HALT_PCT;
+  if (softHalt) console.log(`[breaker] ${hardHalt?'hard -1%':'soft -0.5%'}: no new entries; exit management continues`);
 
   const insts = await instruments();
   const yesInsts = insts.filter(i => i.outcome_side === 'yes');
@@ -162,11 +168,11 @@ export async function tick() {
       const heldSide = posBySymbol[yes.symbol] ? 'yes' : 'no';
       const prob = heldSide === 'yes' ? quote.yesProb : quote.noProb;
       console.log(`[hold] ${yes.name.slice(0, 60)} ${heldSide} prob ${prob}`);
-      if (prob >= TAKE_PROFIT_PROB || prob <= STOP_PROB) {
+      if (hardHalt || prob >= TAKE_PROFIT_PROB || prob <= STOP_PROB) {
         const inst = byEvent[yes.event_id][heldSide];
         const qty = Math.abs(Number(held.qty || held.quantity));
         const sellPrice = roundToIncrement(Math.max(0.01, prob - LIMIT_SLACK), inst.price_increment);
-        console.log(`[exit] prob ${prob} ${prob >= TAKE_PROFIT_PROB ? 'take-profit' : 'stop'} selling ${qty}`);
+        console.log(`[exit] prob ${prob} ${hardHalt?'hard-halt flatten':prob >= TAKE_PROFIT_PROB ? 'take-profit' : 'stop'} selling ${qty}`);
         await placeOrder(inst, 'sell', qty, sellPrice, 'close');
         delete state.entries[inst.symbol];
       } else {
@@ -185,9 +191,16 @@ export async function tick() {
 
   candidates.sort((a, b) => b.liquidity - a.liquidity);
   let openCount = Object.keys(posBySymbol).length;
+  const themeOf = n => n.toLowerCase().replace(/[^a-z ]/g,'').split(' ').filter(w=>w.length>3).slice(0,2).join(' ');
+  const themePct = {}; for (const c of candidates) if (c.topUp) themePct[themeOf(c.name)]=(themePct[themeOf(c.name)]||0)+POSITION_PCT/SLICES;
   for (const c of candidates) {
     console.log(`[candidate] ${c.side} prob ${c.prob} liq $${Math.round(c.liquidity)} ${c.name.slice(0, 60)}`);
+    if (softHalt) { console.log('[breaker] soft halt: skip new entry'); break; }
+    if (c.liquidity < MIN_LIQUIDITY || c.prob > MAX_PROB) { console.log(`[gate] liq/prob skip ${c.name.slice(0,40)}`); continue; }
     if (openCount >= MAX_POSITIONS) break;
+    const theme = themeOf(c.name);
+    if ((themePct[theme]||0) + POSITION_PCT/SLICES > MAX_THEME_PCT) { console.log(`[theme-cap] ${theme} skip`); continue; }
+    themePct[theme]=(themePct[theme]||0)+POSITION_PCT/SLICES;
     const notional = equity * POSITION_PCT / SLICES;
     const qty = Math.floor((notional / c.prob) * 100) / 100;
     if (qty < Number(c.inst.min_qty || 5)) continue;
