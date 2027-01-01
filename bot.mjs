@@ -11,6 +11,9 @@
 // a stale quote cannot cause a bad fill. Risk rules: max 1.5% of equity
 // per market, max 12 markets, take profit when implied prob reaches
 // 0.97, stop out if it falls below 0.55, daily-loss circuit breaker.
+// 2027-01-01: slice size cut 0.5% -> 0.15% of equity (10 slices to the same
+// 1.5% per-market cap) with IOC entries, so position building is finer-
+// grained without raising total exposure; all risk caps unchanged.
 // Every order's client_order_id carries the entry commit tag
 // (mf1.<commit8>.<n>) so fills are attributable to this entry.
 
@@ -31,8 +34,11 @@ const MAX_SPREAD = 0.03;
 const MIN_DAYS_TO_END = 2; // no near-settlement single-source risk; missing endDate rejected
 const MAX_THEME_PCT = 0.04; // same-theme total cap, of equity              // gamma liquidity, USD
 const MAX_DAYS_TO_END = 90;               // avoid far-dated capital lockup
-const POSITION_PCT = 0.015;               // per market target, of equity
-const SLICES = 3;                         // build each position in hourly slices
+const POSITION_PCT = 0.015;               // per market target cap, of equity (unchanged)
+const SLICE_PCT = 0.0015;                 // 0.15% per slice (was 0.5% = 1.5%/3); finer slices, same per-market cap
+const SLICES = Math.round(POSITION_PCT / SLICE_PCT); // 10 slices to full size
+const MAX_ENTRY_ATTEMPTS_PER_MARKET = 15; // cap IOC retries per market (anti-churn)
+const MAX_ENTRY_ORDERS_PER_TICK = 4;      // spread entries across hourly ticks
 const MAX_POSITIONS = 12;
 const TAKE_PROFIT_PROB = 0.97;
 const STOP_PROB = 0.55;
@@ -107,12 +113,12 @@ function loadState() {
     if (existsSync(f)) {
       try {
         const s = JSON.parse(readFileSync(f, 'utf8'));
-        if (s && typeof s === 'object') { s.entries ||= {}; s.pending ||= {}; if (f !== STATE_FILE) s.recoveredFromBackup = true; return s; }
+        if (s && typeof s === 'object') { s.entries ||= {}; s.pending ||= {}; s.attempts ||= {}; if (f !== STATE_FILE) s.recoveredFromBackup = true; return s; }
       } catch { /* try backup */ }
     }
   }
   const existed = existsSync(STATE_FILE) || existsSync(STATE_FILE + '.bak');
-  return { day: null, dayStartEquity: null, entries: {}, pending: {}, stateLost: existed };
+  return { day: null, dayStartEquity: null, entries: {}, pending: {}, attempts: {}, stateLost: existed };
 }
 function saveState(s) {
   const { stateLost, recoveredFromBackup, ...persist } = s;
@@ -182,6 +188,14 @@ async function exitOrder(inst, qty, prob) {
   return qty - remaining;
 }
 
+// Approx fraction of equity already committed to a market. Legacy entries
+// (pre-2027-01-01) were built in 0.5% slices and have no investedPct.
+function investedPctOf(entry) {
+  if (!entry) return 0;
+  if (Number.isFinite(entry.investedPct)) return entry.investedPct;
+  return (entry.slices || 0) * 0.005;
+}
+
 export async function tick() {
   const account = await api('/v1/account');
   if (account.equity == null && account.cash == null) { console.log('[halt] equity unavailable; standing down (no default 100000)'); return {halted:true, reason:'no-equity'}; }
@@ -204,7 +218,8 @@ export async function tick() {
       if (!o) continue;
       if (Number(o.filled_qty || 0) > 0) {
         const prev = state.entries[symbol];
-        state.entries[symbol] = { prob: pend.prob, at: pend.at, slices: (prev?.slices || 0) + 1 };
+        state.entries[symbol] = { prob: pend.prob, at: pend.at, slices: (prev?.slices || 0) + 1,
+          investedPct: investedPctOf(prev) + (pend.slicePct || SLICE_PCT) };
         console.log('[slice] pending order filled, slice counted', symbol);
         delete state.pending[symbol];
       } else if (['canceled', 'cancelled', 'rejected', 'expired'].includes(o.status)) {
@@ -262,7 +277,7 @@ export async function tick() {
         if (hardHalt) (state.cooldownUntil ||= {})[inst.symbol] = nextUtcMidnight;
       } else {
         const entry = state.entries[heldSide === 'yes' ? yes.symbol : byEvent[yes.event_id].no.symbol];
-        if (entry && (entry.slices || 1) < SLICES && prob >= MIN_PROB && prob <= MAX_PROB) {
+        if (entry && investedPctOf(entry) < POSITION_PCT - 1e-9 && prob >= MIN_PROB && prob <= MAX_PROB) {
           candidates.push({ inst: byEvent[yes.event_id][heldSide], side: heldSide, prob, liquidity: quote.liquidity, name: yes.name, topUp: true });
         }
       }
@@ -277,27 +292,45 @@ export async function tick() {
   candidates.sort((a, b) => b.liquidity - a.liquidity);
   let openCount = Object.keys(posBySymbol).length;
   const themeOf = n => n.toLowerCase().replace(/[^a-z ]/g,'').split(' ').filter(w=>w.length>3).slice(0,2).join(' ');
-  const themePct = {}; for (const c of candidates) if (c.topUp) themePct[themeOf(c.name)]=(themePct[themeOf(c.name)]||0)+POSITION_PCT/SLICES;
+  const themePct = {}; for (const c of candidates) if (c.topUp) themePct[themeOf(c.name)]=(themePct[themeOf(c.name)]||0)+SLICE_PCT;
+  let entryOrdersThisTick = 0;
   for (const c of candidates) {
     console.log(`[candidate] ${c.side} prob ${c.prob} liq $${Math.round(c.liquidity)} ${c.name.slice(0, 60)}`);
     if (softHalt) { console.log('[breaker] soft halt: skip new entry'); break; }
+    if (entryOrdersThisTick >= MAX_ENTRY_ORDERS_PER_TICK) { console.log('[pace] per-tick entry cap reached; rest next tick'); break; }
     if (Date.now() < (state.cooldownUntil?.[c.inst.symbol] || 0)) { console.log('[cooldown] hard-halt cooldown skip', c.name.slice(0,40)); continue; }
     if (c.liquidity < MIN_LIQUIDITY || c.prob > MAX_PROB) { console.log(`[gate] liq/prob skip ${c.name.slice(0,40)}`); continue; }
-    if (openCount >= MAX_POSITIONS) break;
+    if (!c.topUp && openCount >= MAX_POSITIONS) { console.log('[cap] max positions; top-ups still allowed'); continue; }
     const theme = themeOf(c.name);
-    if ((themePct[theme]||0) + POSITION_PCT/SLICES > MAX_THEME_PCT) { console.log(`[theme-cap] ${theme} skip`); continue; }
-    themePct[theme]=(themePct[theme]||0)+POSITION_PCT/SLICES;
-    const notional = equity * POSITION_PCT / SLICES;
+    if ((themePct[theme]||0) + SLICE_PCT > MAX_THEME_PCT) { console.log(`[theme-cap] ${theme} skip`); continue; }
+    themePct[theme]=(themePct[theme]||0)+SLICE_PCT;
+    const alreadyPct = c.topUp ? investedPctOf(state.entries[c.inst.symbol]) : 0;
+    const slicePct = Math.min(SLICE_PCT, POSITION_PCT - alreadyPct);
+    if (slicePct <= 0) continue;
+    if ((state.attempts[c.inst.symbol] || 0) >= MAX_ENTRY_ATTEMPTS_PER_MARKET) { console.log('[cap] entry attempts cap', c.name.slice(0,40)); continue; }
+    const notional = equity * slicePct;
     const qty = Math.floor((notional / c.prob) * 100) / 100;
     if (qty < Number(c.inst.min_qty || 5)) continue;
     if (openBySymbolSide.has(c.inst.symbol + ':buy') || state.pending[c.inst.symbol]) { console.log('[dup] open/pending buy exists; skip', c.name.slice(0, 40)); continue; }
     const limitPrice = roundToIncrement(c.prob + LIMIT_SLACK, c.inst.price_increment);
-    const res = await placeOrder(c.inst, 'buy', qty, limitPrice, 'open');
+    // IOC at quoted prob + slack: a real attempt at market, unfilled remainder
+    // cancels instead of resting and blocking the symbol for later ticks.
+    let res;
+    try { res = await placeOrder(c.inst, 'buy', qty, limitPrice, 'open', 'ioc'); }
+    catch (e) {
+      console.log('[entry] IOC rejected (' + e.message.slice(0, 120) + '); GTC fallback');
+      res = await placeOrder(c.inst, 'buy', qty, limitPrice, 'open', 'gtc');
+    }
+    entryOrdersThisTick++;
+    state.attempts[c.inst.symbol] = (state.attempts[c.inst.symbol] || 0) + 1;
     if (filledQty(res) > 0) { // slice counts only after confirmed fill
       const prev = state.entries[c.inst.symbol];
-      state.entries[c.inst.symbol] = { prob: c.prob, at: new Date().toISOString(), slices: (prev?.slices || 0) + 1 };
+      state.entries[c.inst.symbol] = { prob: c.prob, at: new Date().toISOString(), slices: (prev?.slices || 0) + 1,
+        investedPct: investedPctOf(prev) + slicePct };
+    } else if (['canceled', 'cancelled', 'rejected', 'expired'].includes(res.order?.status)) {
+      console.log('[slice] IOC unfilled and cancelled; retry next tick', c.inst.symbol);
     } else { // resting/unfilled: track pending, reconcile next ticks
-      state.pending[c.inst.symbol] = { clientOrderId: res.order?.client_order_id, prob: c.prob, at: new Date().toISOString() };
+      state.pending[c.inst.symbol] = { clientOrderId: res.order?.client_order_id, prob: c.prob, at: new Date().toISOString(), slicePct };
       console.log('[slice] order unfilled; slice not counted yet', c.inst.symbol);
     }
     if (!c.topUp) openCount++;

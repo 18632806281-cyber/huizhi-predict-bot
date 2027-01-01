@@ -53,3 +53,13 @@ min days-to-end, same-theme cap, tiered UTC-day breaker, fill-first IOC
 exits with open-order duplicate checks, slice counting only on confirmed
 fills with pending reconciliation, persisted day-start baseline with
 backup and no silent breaker reset on state loss.
+
+## Update 2027-01-01 (finer slices)
+Slice size cut from 0.5% to 0.15% of equity (10 slices to the same 1.5%
+per-market cap; total exposure unchanged). Entries are IOC limit orders at
+quoted prob + 0.01 (GTC fallback if IOC rejected), max 4 entry orders per
+tick, max 15 entry attempts per market. Legacy positions built in 0.5%
+slices are accounted at their old slice size so the 1.5% cap still holds.
+All risk gates unchanged (prob band, liquidity/volume/spread, theme cap
+4%, max 12 markets, tiered UTC-day breaker). Race deadline:
+2027-01-03 07:47 +08 (2027-01-02T23:47Z).
